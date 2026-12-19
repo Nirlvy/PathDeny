@@ -1,0 +1,21 @@
+<resources>
+    <style name="AppStyle" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#111626</item>
+        <item name="android:colorAccent">#8bcdff</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:alertDialogTheme">@style/GlassAlert</item>
+    </style>
+    <style name="GlassAlert" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:colorAccent">#8bcdff</item>
+        <item name="android:textColorPrimary">#f5f8ff</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+</resources>

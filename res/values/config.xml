@@ -1,0 +1,8 @@
+<resources>
+    <string name="desc">共享存储路径管理 · 禁止创建与防误删。只勾选媒体存储（MediaProvider），重启后在 App 中自检。</string>
+    <string-array name="scope">
+        <item>com.android.providers.media.module</item>
+        <item>com.google.android.providers.media.module</item>
+        <item>com.android.providers.media</item>
+    </string-array>
+</resources>
