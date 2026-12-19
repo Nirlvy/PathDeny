@@ -437,7 +437,10 @@ public final class Home extends Activity {
         Switch hide=new Glass.Toggle(this,night);hide.setChecked(iconHidden());hide.setContentDescription("隐藏桌面图标");
         line.addView(hide);click(line,0,10,()->hide.performClick());body.addView(line);
         gap(body,4);body.addView(caption("隐藏后，可从 LSPosed → 模块 → PathDeny 打开模块设置，再关闭此开关恢复图标。"));
-        gap(body,14);divider(body);gap(body,12);body.addView(caption("PathDeny  0.5.0   ·   LSPosed"));
+        String version="";
+        try{version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}
+        catch(PackageManager.NameNotFoundException ignored){}
+        gap(body,14);divider(body);gap(body,12);body.addView(caption("PathDeny  "+version+"   ·   LSPosed"));
         sheet().setTitle("应用设置").setView(body)
             .setNegativeButton("取消",null).setPositiveButton("保存",(d,i)->{
                 boolean hidden=hide.isChecked();

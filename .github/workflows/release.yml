@@ -1,0 +1,102 @@
+name: Android APK
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test and build
+        shell: bash
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0'
+          fi
+          ./test.sh
+          ./build.sh --ci "$GITHUB_RUN_NUMBER"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: unsigned-apk
+          path: build/PathDeny-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Nirlvy/PathDeny'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: unsigned-apk
+          path: input
+      - name: Check APK and prepare release
+        shell: bash
+        run: |
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$bt/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0'
+          fi
+          apk=input/PathDeny-unsigned.apk
+          meta=$("$bt/aapt" dump badging "$apk" | sed -n '1p')
+          [[ $meta == "package: name='io.github.nirlvy.pathdeny' "* ]]
+          version=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<<"$meta")
+          [[ $version =~ ^[0-9]+(\.[0-9]+)+-r[1-9][0-9]*$ && $version == *"-r$GITHUB_RUN_NUMBER" ]]
+          [[ $(unzip -p "$apk" assets/xposed_init) == io.github.nirlvy.pathdeny.Entry ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "APK=PathDeny-$version.apk" >> "$GITHUB_ENV"
+      - name: Sign and verify
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.PATHDENY_KEYSTORE_B64 }}
+          KS_PASSWORD: ${{ secrets.PATHDENY_KEYSTORE_PASSWORD }}
+        run: |
+          : "${KEYSTORE:?Missing signing key}" "${KS_PASSWORD:?Missing keystore password}"
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/pathdeny.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$key"
+          unset KEYSTORE
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          "$bt/apksigner" sign --ks "$key" --ks-key-alias pathdeny --ks-pass env:KS_PASSWORD \
+            --v4-signing-enabled false --out "$APK" input/PathDeny-unsigned.apk
+          unset KS_PASSWORD
+          "$bt/zipalign" -c 4 "$APK"
+          "$bt/apksigner" verify --verbose --print-certs "$APK" | tee verification.txt
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: ddf6f2bfb079c03793e0e01e43223bf164baaa20bb00e00b48bff24cd27313bf' verification.txt
+          sha256sum "$APK" > "$APK.sha256"
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx false; then
+            [[ $(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha) == "$GITHUB_SHA" ]]
+            echo "Release $tag already published"
+            exit 0
+          fi
+          latest=false
+          if [[ $(gh api "repos/$GH_REPO/commits/main" --jq .sha) == "$GITHUB_SHA" ]]; then
+            latest=true
+          fi
+          gh release create "$tag" "$APK" "$APK.sha256" --target "$GITHUB_SHA" \
+            --title "PathDeny $VERSION" --latest="$latest" \
+            --notes "对应提交 $GITHUB_SHA"
