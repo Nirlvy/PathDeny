@@ -1,21 +1,70 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")"
-S="$PWD"; W=$(mktemp -d)
+S="$PWD"
+if [[ -n ${SHOTS:-} ]]; then
+    mkdir -p "$SHOTS"
+    SHOTS=$(realpath -- "$SHOTS")
+fi
+W=$(mktemp -d)
+stage='locate the Android SDK'
 cleanup_test_dir() {
-    if [ -n "${SHOTS:-}" ] && compgen -G "$W/*.png" >/dev/null; then
-        cp "$W"/*.png "$SHOTS"
+    local status=$?
+    if (( status != 0 )); then
+        printf 'Android tests failed while trying to %s (exit %d).\n' "$stage" "$status" >&2
     fi
-    rm -rf "$W"
+    if [[ -n ${SHOTS:-} ]]; then
+        shopt -s nullglob
+        local screenshots=("$W"/*.png)
+        if (( ${#screenshots[@]} )) && ! cp -- "${screenshots[@]}" "$SHOTS/"; then
+            status=1
+        fi
+    fi
+    rm -rf -- "$W" || status=1
+    exit "$status"
 }
 trap cleanup_test_dir EXIT
-BT="${BUILD_TOOLS:-${ANDROID_HOME:-.}/build-tools/35.0.0}"
-JAR="${ANDROID_JAR:-${ANDROID_HOME:-.}/platforms/android-35/android.jar}"
-LIB="${ROBO_LIB:?Set ROBO_LIB to a directory of Robolectric 4.14.1 + dependencies}"
+W=$(realpath -- "$W")
+BT=$(realpath -m -- "${BUILD_TOOLS:-${ANDROID_HOME:-.}/build-tools/35.0.0}")
+JAR=$(realpath -m -- "${ANDROID_JAR:-${ANDROID_HOME:-.}/platforms/android-35/android.jar}")
+if [[ ! -x "$BT/aapt2" || ! -f "$JAR" ]]; then
+    printf 'Expected aapt2 at %s and the API 35 jar at %s.\n' "$BT/aapt2" "$JAR" >&2
+    exit 1
+fi
+stage='prepare dependencies'
+LIB=${ROBO_LIB:-}
+if [[ -z $LIB ]]; then
+    LIB=$(bash tests/fetch-robolectric.sh)
+fi
+LIB=$(realpath -- "$LIB")
+if [[ ! -f "$LIB/android-all-instrumented-15-robolectric-12650502-i7.jar" || ! -f "$LIB/robolectric-4.14.1.jar" ]]; then
+    printf 'Robolectric 4.14.1 and its instrumented API 35 jar are required in %s.\n' "$LIB" >&2
+    exit 1
+fi
 cd "$W"
-mkdir -p check/com/android/tools gen
-"$BT/aapt2" compile --dir "$S/res" -o res.zip
-"$BT/aapt2" link -I "$JAR" -o resources.apk --manifest "$S/AndroidManifest.xml" --java gen -A "$S/assets" res.zip
-printf 'android_resource_apk=%s\nandroid_merged_manifest=%s\nandroid_custom_package=io.github.nirlvy.pathdeny\nandroid_merged_assets=%s\nandroid_merged_resources=%s\n' "$PWD/resources.apk" "$S/AndroidManifest.xml" "$S/assets" "$S/res" >check/com/android/tools/test_config.properties
-java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 -cp "$JAR:$(printf '%s:' "$LIB"/*.jar)" -d check $(find "$S/src" "$S/tests/android" gen -name '*.java')
-java -Xmx1300m -Drobolectric.offline=true -Drobolectric.dependency.dir="$LIB" -Djava.awt.headless=true -cp "check:$LIB/*" org.junit.runner.JUnitCore io.github.nirlvy.pathdeny.RunHook io.github.nirlvy.pathdeny.RunUi
+stage='compile Android resources'
+mkdir -p check/com/android/tools gen tmp
+# Keep the Robolectric properties independent of the checkout path.
+ln -s "$S" project
+"$BT/aapt2" compile --dir project/res -o res.zip
+"$BT/aapt2" link -I "$JAR" -o resources.apk --manifest project/AndroidManifest.xml --java gen -A project/assets res.zip
+cat >check/com/android/tools/test_config.properties <<'EOF'
+android_resource_apk=resources.apk
+android_merged_manifest=project/AndroidManifest.xml
+android_custom_package=io.github.nirlvy.pathdeny
+android_merged_assets=project/assets
+android_merged_resources=project/res
+EOF
+stage='compile Android tests'
+find project/src project/tests/android gen -name '*.java' -print0 > java-inputs
+mapfile -d '' -t sources < java-inputs
+dependencies=$(printf ':%s' "$LIB"/*.jar)
+java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 -cp "$JAR$dependencies" -d check "${sources[@]}"
+stage='run Android tests'
+test_classes=()
+for test_source in project/tests/android/Run*.java; do
+    filename=${test_source##*/}
+    test_classes+=("io.github.nirlvy.pathdeny.${filename%.java}")
+done
+java -Xmx1300m -Drobolectric.offline=true -Drobolectric.dependency.dir="$LIB" -Djava.awt.headless=true \
+    -Djava.io.tmpdir="$W/tmp" -cp "check:$LIB/*" org.junit.runner.JUnitCore "${test_classes[@]}"

@@ -24,6 +24,7 @@ jobs:
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0'
           fi
           ./test.sh
+          ./android-tests.sh
           ./build.sh --ci "$GITHUB_RUN_NUMBER"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -34,7 +35,7 @@ jobs:
           overwrite: true
 
   release:
-    if: github.ref == 'refs/heads/main' && github.repository == 'Nirlvy/PathDeny'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Nirlvy/PathDeny'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10

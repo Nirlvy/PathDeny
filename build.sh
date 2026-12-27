@@ -37,8 +37,12 @@ fi
 mkdir -p "$W/res" "$W/gen" "$W/classes" "$W/dex"
 "$BT/aapt2" compile --dir res -o "$W/res.zip"
 "$BT/aapt2" link -I "$JAR" -o "$W/packed.apk" --manifest AndroidManifest.xml "${LINK_FLAGS[@]}" --java "$W/gen" -A assets "$W/res.zip"
-java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$JAR" -classpath "$API:$BT/core-lambda-stubs.jar" -d "$W/classes" $(find "$W/gen" src -name '*.java')
-"$BT/d8" --min-api 30 --release --lib "$JAR" --classpath "$API" --output "$W/dex" $(find "$W/classes" -name '*.class')
+find "$W/gen" src -name '*.java' -print0 > "$W/java-inputs"
+mapfile -d '' -t sources < "$W/java-inputs"
+java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$JAR" -classpath "$API:$BT/core-lambda-stubs.jar" -d "$W/classes" "${sources[@]}"
+find "$W/classes" -name '*.class' -print0 > "$W/dex-inputs"
+mapfile -d '' -t classes < "$W/dex-inputs"
+"$BT/d8" --min-api 30 --release --lib "$JAR" --classpath "$API" --output "$W/dex" "${classes[@]}"
 python3 - "$W" <<'PY'
 import sys,zipfile
 from pathlib import Path
