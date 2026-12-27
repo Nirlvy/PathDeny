@@ -74,7 +74,8 @@ public final class PolicyTest {
    check(Cleanup.blocked(parse("1\nT/cache\nB/cache/sub"),"/cache/sub")!=null);
    check(Cleanup.blocked(parse("1\nP/cache\nB/cache/sub"),"/cache/sub")==null);
    check(Cleanup.blocked(parse("1\nB/cache\nP/cache2"),"/cache")==null);
-   check(Cleanup.blocked(parse("1\nB/ANDROID"),"/ANDROID")!=null);
+   refused(()->parse("1\nB/ANDROID"));
+   check(Cleanup.blocked(fromStorage("1\nB/ANDROID"),"/ANDROID")!=null);
    Files.createSymbolicLink(root.resolve("link"),root.resolve("cache"));
    refused(()->Cleanup.scan(root,p,Arrays.asList("/link")));refused(()->Cleanup.scan(root,p,Arrays.asList("/link/sub")));
    Files.createSymbolicLink(root.resolve("cache/alias"),root.resolve("keep"));
@@ -186,7 +187,91 @@ public final class PolicyTest {
    Files.createDirectories(root.resolve("data/media"));
    check(Cleanup.scanAll(root,parse("1\nG/da*")).entries.isEmpty());
  }
+ static void storageAliases(Path root)throws Exception{
+   for(String reserved:List.of("/android","/ANDroid/Data","/anDRoid/Data/com.pkg","/ANDROID/OBB","/SDCard/child","/daTA/mEdia","/Mnt/User/0","/STORAGE")){
+     rejectBad(reserved);
+     check(!valid(reserved,'T'));check(!valid(reserved,'D'));check(!valid(reserved,'g'));
+     check(Cleanup.blocked(parse("1"),reserved)!=null);
+   }
+   check(valid("/Android/media",'B'));check(valid("/Android/database",'P'));
+   check(valid("/Android/obb2",'T'));check(valid("/Android2",'B'));
+   check(input("/sdcard/child").equals("/child"));check(input("/Download//ad").equals("/Download//ad"));
+   check(canonicalDisplay("/doWnloaD/Case").equals("/Download/Case"));
+   check(canonicalDisplay("/dcim/MyPhoto").equals("/DCIM/MyPhoto"));check(canonicalDisplay("/dcim-2").equals("/dcim-2"));
+   String raw="1\nB/foo\nT/MyPhotos\nG/download/*.tmp\nH/Sources/.abc*";
+   Policy p=parse(raw);
+   check(p.encode().equals(raw));check(p.existing("/myphotos").equals("/MyPhotos"));
+   check(p.existing("/myphotos2")==null);
+   for(String r:ROOTS){
+     for(String path:List.of("/fOo","///Foo","/a/.//../foo","/FOO/.","/foo////","/foo/bar/..")){
+       check(p.deny(CREATE,r+path,null));check(p.deny(MKDIR,r+path,null));
+     }
+     for(String path:List.of("/..","/../foo","/safe/../../Foo","/./../foo","//","/./","/foo/..","/foo/../..","/foo/.././")){
+       check(relative(r+path)==null);check(!p.deny(CREATE,r+path,null));
+     }
+     check(p.deny(RENAME,r+"/other",r+"/Download"));
+     check(p.deny(RENAME,r+"/other",r+"/DOWNLOAD//new.TMP"));
+     check(p.deny(CREATE,r+"/downLoad//../DOWNLOAD/./a.TmP",null));
+     check(!p.deny(CREATE,r+"/downLoad/a.TmP.txt",null));
+     check(!p.deny(CREATE,r+"/downLoad/sub/a.TMP",null));
+     check(p.deny(CREATE,r+"/Sources/.ABCDEF/x",null));
+     check(!p.deny(CREATE,r+"/other/.abc/x",null));
+     check(p.deny(RMDIR,r+"/android/DaTa",null));check(p.deny(RMDIR,r+"/ANDROID",null));
+     check(!p.deny(DELETE,r+"/android/Data/file",null));check(p.deny(DELETE,r+"/myphotos/./A1",null));
+     check(p.deny(RENAME,r+"/android",r+"/ANDROID"));
+     check(!p.deny(RENAME,r+"/Android",A+"/./Android"));
+     check(!p.deny(RENAME,r+"/Download/b.tmp",A+"/Download//b.tmp"));
+     check(p.deny(RENAME,r+"/a",r+"/MYphotos/dir"));
+   }
+   check(!p.deny(CREATE,"/storage/emulated/1/../0/foo",null));
+   check(!p.deny(CREATE,"/storage/emulated/0/../0/foo",null));
+   check(!p.deny(CREATE,"/storage/emulated/0//x/../../0/foo",null));
+   check(p.deny(CREATE,"//storage/./emulated//0/foo",null));
+   check(relative(A+"/.cache/..dot").equals("/.cache/..dot"));
+   check(relative(A+"/.hidden/sub/..").equals("/.hidden"));
+   check(relative(A+"/file\0.txt")==null);check(relative(A+"/"+"x".repeat(4200))==null);
+   refused(()->parse("1\nP/Photos\nB/photos"));
+   refused(()->parse("1\nB/Folder\nb/folder"));
+   String old="1\nB/ANDROID\nB/Android/DATA/app\nP/photos\nD/PHOTOS\nB/kept\nB/Cache\nD/CACHE\nG/Download/.*";
+   Policy recovered=fromStorage(old);
+   check(!recovered.migrationNotice.isEmpty());check(recovered.enabled);
+   check(recovered.deny(DELETE,A+"/PHOTOS",null));check(!recovered.deny(CREATE,A+"/photos",null));
+   check(recovered.deny(CREATE,A+"/kept",null));check(!recovered.deny(CREATE,A+"/Cache",null));
+   check(recovered.deny(RMDIR,A+"/android/data",null));check(!recovered.deny(CREATE,A+"/android/data/app",null));
+   check(recovered.items.size()==6);check(parse(recovered.encode()).encode().equals(recovered.encode()));
+   check(fromStorage("1\nG/Download/*\nT/doWNload\nB/CACHE\nP/cache").items.get("/cache")=='P');
+   check(!fromStorage("0\nB/ANDROID\nB/Keep").enabled);
+   refused(()->fromStorage("1\nB/../../outside"));
+   Selection selected=new Selection(p,false);
+   check(selected.state("/FOO")==Selection.CHECKED);check(!selected.editable("/myphotos"));
+   check(!selected.set("/ANDroid/data",true));check(!selected.set("/MyPHOTOS",true));
+   check(selected.state("/DOWNLOAD")==Selection.PARTIAL);
+   check(selected.set("/FOO",false));check(selected.set("/FOO",true));check(selected.result().equals(p.items));
+   check(selected.set("/new/item",true));check(!selected.set("/NEW/ITEM",true));check(selected.state("/NEW")==Selection.PARTIAL);
+   check(selected.set("/NEW/ITEM",false));check(selected.added()==0);check(selected.result().equals(p.items));
+   Path downloads=Files.createDirectory(root.resolve("Download"));
+   for(String name:List.of("a.TMP","b.tmp","Z.tmp","folder"))Files.createFile(downloads.resolve(name));
+   try{Cleanup.scanAll(downloads.resolve("folder"),p);check(false);}
+   catch(NotDirectoryException expected){check(true);}
+   Cleanup review=Cleanup.scanAll(root,p);
+   check(review.targets.equals(List.of("/Download/b.tmp","/Download/Z.tmp")));
+   check(review.entries.stream().allMatch(i->i.direct));
+   check(review.execute(p).deleted==2);check(Files.exists(downloads.resolve("a.TMP")));
+   Files.createFile(downloads.resolve("c.tmp"));
+   Policy protectedOne=parse("1\nP/download/C.TMP\nG/Download/*.tmp");
+   check(Cleanup.scanAll(root,protectedOne).entries.isEmpty());
+   Policy paused=parse("1\ng/download/C.*\nG/Download/*.tmp");
+   check(Cleanup.scanAll(root,paused).entries.isEmpty());
+   Policy folder=parse("1\nB/Download\nB/download/child");
+   Cleanup dir=Cleanup.scanAll(root,folder);
+   check(dir.targets.size()==1&&dir.entries.size()==4);check(dir.entries.get(0).direct);
+   check(!dir.entries.get(1).direct);check(dir.entries.get(1).relative.equals("/Download/a.TMP"));
+   check(dir.entries.get(2).relative.equals("/Download/c.tmp"));
+   Files.delete(downloads.resolve("a.TMP"));
+   refused(()->dir.execute(folder));check(Files.exists(downloads.resolve("folder")));
+ }
  public static void main(String[]a)throws Exception{
+   storageAliases(Files.createTempDirectory("PathDeny-aliases"));
    wildcardTests();batchTests(Files.createTempDirectory("PathDeny-batch"));
    mandatoryAndPicker();cleanupTests(Files.createTempDirectory("PathDeny-fixture"));
    String s="1\nB/Download/ad\nD/Ads\nP/DCIM\nT/Documents/收藏\nP/个人/账单.pdf\nb/paused\np/pass";

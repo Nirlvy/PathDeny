@@ -30,17 +30,24 @@ final class Client {
         String reportText(){
             return passedCount()+" / 5 项通过\n\n新建文件　"+report(2,passed)+"\n新建目录　"+report(16,passed)
                 +"\n改名移入　"+report(8,passed)+"\n删除文件　"+deletion()+"\n删除目录　"+report(32,passed)
-                +(allPassed()?"\n\n已验证下载文件夹中的测试操作。":"\n\n请查看状态后重新自检。");
+                +"\n\n自检范围为 Download 中的文件操作。媒体库操作需另行验证。"
+                +(allPassed()?"":"\n请查看状态后重新自检。");
         }
     }
     static final class Status {
-        boolean connected,same,old;
+        boolean connected,same,old,unreadable;
         int hooks;
         long hits,session;
         Verification test;
         String host="media",reason="",last="",deleteInfo="";
         boolean canTest(){return connected&&same&&!old;}
-        boolean ready(){return canTest()&&(hooks&15)==15;}
+        boolean ready(){
+            int fuse=Entry.FUSE_CREATE|Entry.FUSE_DIR|Entry.FUSE_RENAME|DeletionHooks.DIRECT;
+            return canTest()&&(hooks&fuse)==fuse&&mediaReady();
+        }
+        boolean mediaReady(){
+            return (hooks&Entry.MEDIA_PATH)!=0&&(hooks&(DeletionHooks.MEDIA|DeletionHooks.INVALIDATE))!=0;
+        }
         boolean direct(){return (hooks&DeletionHooks.DIRECT)!=0;}
         boolean fallback(){return (hooks&(DeletionHooks.UNCHECKED|DeletionHooks.INVALIDATE|DeletionHooks.EXACT_QUERY))!=0;}
         String routes(){
@@ -70,7 +77,7 @@ final class Client {
             ProviderInfo pi=c.getPackageManager().resolveContentProvider("media",0);
             if(pi!=null)s.host=pi.packageName;
             String data=p.encode();
-            // An old MediaProvider process cannot decode wildcard records.
+            // Only send rules to a module that understands the current matching semantics.
             Bundle r=call("ping",null,null);
             s.old=r.getInt("rulesVersion")<Policy.RULES_VERSION;
             if(!s.old)r=call("sync",data,null);
@@ -89,6 +96,35 @@ final class Client {
     static String report(int expected,int got){
         return (expected&got)==expected?"通过":"未验证";
     }
+    static final class ProbePaths {
+        final String nonce;
+        final File control,file,folder,keep,safe,move;
+        ProbePaths(File dir,String nonce){
+            this.nonce=nonce;
+            String prefix="PathDeny-"+nonce;
+            control=new File(dir,prefix+"-control");
+            file=new File(dir,prefix+"-file");
+            folder=new File(dir,prefix+"-dir");
+            keep=new File(dir,prefix+"-keep");
+            safe=new File(dir,prefix+"-safe");
+            move=new File(dir,prefix+"-move");
+        }
+        // Always check the user-0 Download namespace used by Gate.Trial.
+        private static String logicalPath(File path){return Policy.BASE+"/Download/"+path.getName();}
+        private static boolean denied(Policy p,int op,File path){
+            return p.deny(op,logicalPath(path),null);
+        }
+        String conflict(Policy p){
+            if(denied(p,Policy.CREATE,control)||denied(p,Policy.CREATE,keep)||denied(p,Policy.MKDIR,safe))
+                return "准备";
+            if(denied(p,Policy.CREATE,file)||denied(p,Policy.MKDIR,folder))return "新建";
+            if(denied(p,Policy.DELETE,control)||denied(p,Policy.DELETE,file)||denied(p,Policy.DELETE,keep)||
+                denied(p,Policy.DELETE,move)||denied(p,Policy.RMDIR,folder)||denied(p,Policy.RMDIR,safe))
+                return "清理";
+            if(p.deny(Policy.RENAME,logicalPath(control),logicalPath(move)))return "改名移入";
+            return null;
+        }
+    }
     String check(Policy policy){
         if(!userZero())return "请切回手机的主用户，再运行自检。";
         if(!permission())return "请开启文件访问权限，再运行自检。";
@@ -96,20 +132,33 @@ final class Client {
         Status s=sync(policy);
         if(!s.canTest())return "暂时无法运行自检，请打开「查看状态」。";
         if(!policy.enabled)return "请先启用拦截。";
-        String nonce=cleanNonce();
         File dir=new File(root(),"Download");
         if(!dir.isDirectory())return "请先在文件管理器中创建下载文件夹（Download），再运行自检。";
-        String prefix="PathDeny-"+nonce;
-        File temp=new File(dir,prefix+"-control"),file=new File(dir,prefix+"-file"),folder=new File(dir,prefix+"-dir"),
-            keep=new File(dir,prefix+"-keep"),safe=new File(dir,prefix+"-safe"),move=new File(dir,prefix+"-move");
+        ProbePaths paths=new ProbePaths(dir,cleanNonce());
+        String conflict=paths.conflict(policy);
+        if(conflict!=null)return "Download 的现有规则会拦截自检"+conflict+"。请检查相关规则后重试。";
         List<File> mine=new ArrayList<>();
+        List<String> failed=new ArrayList<>();
+        String report;
+        try{
+            report=runProbe(paths,s.session,mine);
+        }finally{
+            for(File f:mine)try{Files.deleteIfExists(f.toPath());}
+            catch(IOException|RuntimeException e){failed.add(f.getName());}
+        }
+        if(failed.isEmpty())return report;
+        return report+"\n\nDownload 中未能清理的自检项\n"+String.join("\n",failed);
+    }
+    private String runProbe(ProbePaths paths,long session,List<File> mine){
+        File temp=paths.control,file=paths.file,folder=paths.folder,keep=paths.keep,safe=paths.safe,move=paths.move;
+        String nonce=paths.nonce;
         boolean started=false;
         try{
             for(File f:new File[]{file,folder,keep,safe,move,temp})if(f.exists())return "请重新运行自检。";
             if(!temp.createNewFile())return "无法创建自检文件，请检查设备剩余空间和文件访问权限。";mine.add(temp);
             if(!keep.createNewFile())return "无法创建自检文件，请检查设备剩余空间和文件访问权限。";mine.add(keep);
             if(!safe.mkdir())return "无法创建自检目录，请检查设备剩余空间和文件访问权限。";mine.add(safe);
-            call("begin",null,nonce);started=true;
+            started=true;call("begin",null,nonce);
             int actual=0;
             try{if(file.createNewFile())mine.add(file);else if(!file.exists())actual|=2;}
             catch(IOException e){if(!file.exists())actual|=2;}
@@ -121,14 +170,13 @@ final class Client {
             if(!safe.delete()&&safe.isDirectory())actual|=32;
             if(temp.renameTo(move))mine.add(move);else if(temp.exists()&&!move.exists())actual|=8;
             Bundle reply=call("finish",null,nonce);started=false;
-            if(reply.getLong("session")!=s.session)return "自检已中断，请重新运行。";
-            Verification result=new Verification(s.session,actual,reply.getInt("flags"),removed,reply.getString("deleteVia",""));
+            if(reply.getLong("session")!=session)return "自检已中断，请重新运行。";
+            Verification result=new Verification(session,actual,reply.getInt("flags"),removed,reply.getString("deleteVia",""));
             latest=result;
             return result.reportText();
         }catch(Exception e){return "自检已中断，请打开「查看状态」重新检测。";}
         finally{
             if(started)try{call("finish",null,nonce);}catch(Exception ignored){}
-            for(File f:mine)try{Files.deleteIfExists(f.toPath());}catch(Exception ignored){}
         }
     }
 }

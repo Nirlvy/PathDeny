@@ -22,11 +22,12 @@ final class Cleanup {
 
     static final class Item {
         final String relative;
-        final boolean directory;
+        final boolean directory,direct;
         final Object key;
         final long length;
         final FileTime modified;
-        Item(String rel,BasicFileAttributes a){
+        Item(String rel,BasicFileAttributes a,boolean target){
+            direct=target;
             relative=rel;directory=a.isDirectory();key=a.fileKey();
             length=a.size();modified=a.lastModifiedTime();
         }
@@ -38,17 +39,18 @@ final class Cleanup {
     }
     Cleanup(Path base,Policy rules)throws IOException{
         root=base.toRealPath();
-        if(root.getParent()==null||!Files.isDirectory(root,NOFOLLOW_LINKS))throw new IOException("无法确定共享存储位置");
+        if(root.getParent()==null||!Files.isDirectory(root,NOFOLLOW_LINKS))throw new NotDirectoryException(root.toString());
         policy=rules;
     }
     static boolean within(String path,String parent){
-        return path.equalsIgnoreCase(parent)||(path.length()>parent.length()
-            &&path.charAt(parent.length())=='/'&&path.regionMatches(true,0,parent,0,parent.length()));
+        String x=Policy.key(path),y=Policy.key(parent);
+        return x.equals(y)||x.startsWith(y+"/");
     }
     static String blocked(Policy p,String rel){
-        Character t=p.items.get(rel);
+        String original=p.existing(rel);
+        Character t=p.items.get(original);
         if(!Policy.valid(rel,'B')||Policy.reserved(rel))return "系统目录或无效路径";
-        if(t==null&&!p.matchesDirectMask(rel))return "不在黑名单内";
+        if((t==null||Policy.pattern(t)||!rel.equals(original))&&!p.matchesDirectMask(rel))return "不在黑名单内";
         if(t!=null&&!Policy.on(t))return "规则已暂停";
         for(Map.Entry<String,Character> e:p.items.entrySet()){
             char c=e.getValue();
@@ -59,7 +61,7 @@ final class Cleanup {
                 int slash=path.lastIndexOf('/');
                 if(rel.length()>slash+1&&rel.regionMatches(true,0,path,0,slash+1)){
                     int end=rel.indexOf('/',slash+1);
-                    if((end<0||Policy.deep(c))&&Policy.matchesName(path.substring(slash+1),rel.substring(slash+1,end<0?rel.length():end)))
+                    if((end<0||Policy.deep(c))&&Policy.matchesName(Policy.key(path.substring(slash+1)),Policy.key(rel.substring(slash+1,end<0?rel.length():end))))
                         return "匹配已暂停的规则";
                 }
             }
@@ -126,10 +128,15 @@ final class Cleanup {
             }
         }catch(InterruptedIOException|LimitException e){throw e;}
         catch(NoSuchFileException ignored){}
-        catch(IOException|SecurityException e){skipped++;}
+        catch(IOException|SecurityException|DirectoryIteratorException e){skipped++;}
     }
     static final class LimitException extends IOException{
+        private static final long serialVersionUID=1L;
         LimitException(String message){super(message);}
+    }
+    static final class Changed extends IOException{
+        private static final long serialVersionUID=1L;
+        Changed(String message){super(message);}
     }
     private void collectRoots(Collection<String> selected,boolean auto)throws IOException{
         List<String> ordered=new ArrayList<>(selected);
@@ -143,13 +150,14 @@ final class Cleanup {
                 skipped++;continue;
             }
             boolean covered=false;
-            for(int end=s.lastIndexOf('/');end>0;end=s.lastIndexOf('/',end-1))
-                if(accepted.contains(s.substring(0,end))){covered=true;break;}
-            if(covered||accepted.contains(s))continue;
+            String key=Policy.key(s);
+            for(int end=key.lastIndexOf('/');end>0;end=key.lastIndexOf('/',end-1))
+                if(accepted.contains(key.substring(0,end))){covered=true;break;}
+            if(covered||accepted.contains(key))continue;
             int before=entries.size(),dirs=folders;long size=bytes;
             try{
-                collect(s,0);
-                accepted.add(s);targets.add(s);
+                collect(s,0,0);
+                accepted.add(key);targets.add(s);
                 if(policy.matchesDirectMask(s))matched++;
             }catch(InterruptedIOException|LimitException e){throw e;}
             catch(IOException|SecurityException|DirectoryIteratorException e){
@@ -160,31 +168,44 @@ final class Cleanup {
             }
         }
     }
-    private void collect(String rel,int depth)throws IOException{
+    private void collect(String rel,int depth,int pending)throws IOException{
         if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
         if(depth>96)throw new IOException("目录层级过深");
         if(Policy.reserved(rel))throw new IOException("包含系统目录");
         if(entries.size()>=MAX_ENTRIES)throw new LimitException("一次最多清理 2 万项，请先缩小规则范围");
         Path path=resolve(rel);
-        Item item=new Item(rel,inspect(path));
+        Item item=new Item(rel,inspect(path),depth==0);
         entries.add(item);
         if(item.directory){
             folders++;
+            List<String> children=new ArrayList<>();
             try(DirectoryStream<Path> stream=Files.newDirectoryStream(path)){
-                for(Path child:stream)collect(rel+"/"+child.getFileName().toString(),depth+1);
+                for(Path child:stream){
+                    if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+                    if(pending+children.size()+entries.size()>=MAX_ENTRIES)throw new LimitException("一次最多清理 2 万项，请先缩小规则范围");
+                    children.add(child.getFileName().toString());
+                }
             }
+            children.sort(Policy::compare);
+            // Bound the total number of unvisited siblings across all open directories.
+            int remaining=pending+children.size();
+            for(String child:children)collect(rel+"/"+child,depth+1,--remaining);
         }else bytes+=item.length;
     }
     static final class Result {
         int deleted,skipped;
     }
     Result execute(Policy current)throws IOException{
-        if(!policy.encode().equals(current.encode()))throw new IOException("规则已更改，请重新预览");
-        for(String s:targets)if(blocked(current,s)!=null)throw new IOException("保护范围已变化，请重新预览");
+        if(!policy.encode().equals(current.encode()))throw new Changed("规则已更改，未删除文件。请重新预览。");
+        for(String s:targets)if(blocked(current,s)!=null)throw new Changed("保护范围已变化，未删除文件。请重新预览。");
         // Abort before the first unlink if any entry changed after the preview.
         for(Item item:entries){
-            if(Thread.currentThread().isInterrupted()||!item.matches(inspect(resolve(item.relative)),true))
-                throw new IOException("预览后内容有变化，请重新检查");
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+            BasicFileAttributes now;
+            try{now=inspect(resolve(item.relative));}
+            catch(NoSuchFileException e){throw new Changed("预览中的文件已移走，未删除文件。请重新预览。");}
+            catch(AccessDeniedException e){throw new Changed("无法读取预览中的文件，请检查访问权限。");}
+            if(!item.matches(now,true))throw new Changed("预览后内容有变化，未删除文件。请重新预览。");
         }
         Result result=new Result();
         for(int i=entries.size()-1;i>=0;i--){

@@ -11,6 +11,15 @@ final class Gate {
     final AtomicLong denied=new AtomicLong();
     volatile String last="";
     volatile Trial trial;
+    synchronized void beginTrial(String nonce,int uid,long now){
+        trial=new Trial(nonce,uid,now);
+    }
+    synchronized Trial finishTrial(String nonce,int uid){
+        Trial current=trial;
+        if(current==null||current.issuer!=uid||!current.base.equals("/Download/PathDeny-"+nonce))return null;
+        trial=null;
+        return current;
+    }
     static class Trial{
         final String base;
         final long expires;
