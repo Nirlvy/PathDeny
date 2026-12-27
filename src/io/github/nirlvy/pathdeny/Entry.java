@@ -94,7 +94,7 @@ public final class Entry implements IXposedHookLoadPackage {
             }
         }else if(!"ping".equals(action))return out;
         DeletionHooks d=deletes;
-        out.putInt("protocol",1);out.putInt("rulesVersion",3);out.putInt("mask",mask|(d==null?0:d.bits()));out.putString("host",host);
+        out.putInt("protocol",1);out.putInt("rulesVersion",Policy.RULES_VERSION);out.putInt("mask",mask|(d==null?0:d.bits()));out.putString("host",host);
         out.putString("deleteInfo",d==null?"删除接口尚未初始化":d.details());
         out.putLong("session",SESSION);out.putLong("hits",gate.denied.get());out.putString("last",gate.last);
         out.putString("config",gate.policy.get().encode());return out;

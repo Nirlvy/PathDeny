@@ -42,6 +42,15 @@ public class RunHook {
     Uri u=Uri.parse("content://media/external_primary/file");
     assertTrue(invoke("ensureFileColumns",0,u,Bundle.EMPTY,cv,true,null) instanceof SecurityException);
     assertNull(invoke("ensureFileColumns",0,Uri.parse("content://media/1234-5678/file"),Bundle.EMPTY,cv,true,null));
+    gate.policy.set(Policy.parse("1\nG/Download/.*"));
+    String hidden=root+"/Download/.cache",plain=root+"/Download/book.pdf";
+    assertEquals(e,invoke(add,hidden,id));assertEquals(e,invoke(dir,hidden,id,3));
+    assertNull(invoke(dir,hidden,id,4));assertNull(invoke(del,hidden,id));
+    assertNull(invoke(add,plain,id));assertNull(invoke(add,root+"/Download/sub/.cache",id));
+    assertEquals(e,invoke(mv,plain,hidden,id));assertNull(invoke(mv,hidden,plain,id));
+    cv.put("_display_name",".record");
+    assertTrue(invoke("ensureFileColumns",0,u,Bundle.EMPTY,cv,true,null) instanceof SecurityException);
+    cv.put("_display_name","book.pdf");assertNull(invoke("ensureFileColumns",0,u,Bundle.EMPTY,cv,true,null));
     gate.policy.set(Policy.EMPTY);
     assertNull(invoke(add,junk,id));assertNull(invoke(dir,junk,id,3));assertNull(invoke(del,dcim,id));
  }

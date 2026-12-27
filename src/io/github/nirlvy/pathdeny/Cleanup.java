@@ -1,6 +1,7 @@
 package io.github.nirlvy.pathdeny;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.file.*;
 import java.nio.file.attribute.*;
 import java.util.*;
@@ -17,7 +18,7 @@ final class Cleanup {
     final List<Item> entries=new ArrayList<>();
     final List<String> targets=new ArrayList<>();
     long bytes;
-    int folders;
+    int folders, skipped, matched;
 
     static final class Item {
         final String relative;
@@ -46,12 +47,22 @@ final class Cleanup {
     }
     static String blocked(Policy p,String rel){
         Character t=p.items.get(rel);
-        if(t==null||Policy.white(t)||!Policy.valid(rel,t))return "不在黑名单内";
-        if(!Policy.on(t))return "规则已暂停";
-        if(within(rel,"/Android/data")||within(rel,"/Android/obb")||rel.equalsIgnoreCase("/Android"))return "系统目录";
+        if(!Policy.valid(rel,'B')||Policy.reserved(rel))return "系统目录或无效路径";
+        if(t==null&&!p.matchesDirectMask(rel))return "不在黑名单内";
+        if(t!=null&&!Policy.on(t))return "规则已暂停";
         for(Map.Entry<String,Character> e:p.items.entrySet()){
-            if(!Policy.white(e.getValue()))continue;
-            if(within(e.getKey(),rel)||Policy.deep(e.getValue())&&within(rel,e.getKey()))return "涉及防删白名单";
+            char c=e.getValue();
+            if(!Policy.white(c)&&Policy.on(c))continue;
+            String path=e.getKey();
+            if(within(path,rel)||Policy.deep(c)&&within(rel,path))return "包含受保护或暂停的路径";
+            if(Policy.pattern(c)){
+                int slash=path.lastIndexOf('/');
+                if(rel.length()>slash+1&&rel.regionMatches(true,0,path,0,slash+1)){
+                    int end=rel.indexOf('/',slash+1);
+                    if((end<0||Policy.deep(c))&&Policy.matchesName(path.substring(slash+1),rel.substring(slash+1,end<0?rel.length():end)))
+                        return "匹配已暂停的规则";
+                }
+            }
         }
         return null;
     }
@@ -83,23 +94,77 @@ final class Cleanup {
     static Cleanup scan(Path base,Policy policy,Collection<String> selected)throws IOException{
         Cleanup plan=new Cleanup(base,policy);
         if(selected.isEmpty())throw new IOException("未选中任何路径");
-        List<String> ordered=new ArrayList<>(selected);
-        ordered.sort(Comparator.comparingInt(String::length));
-        for(String s:ordered){
-            String stop=blocked(policy,s);
-            if(stop!=null)throw new IOException(s+"  "+stop);
-            boolean covered=false;
-            for(String parent:plan.targets)if(s.equals(parent)||s.startsWith(parent+"/")){covered=true;break;}
-            if(!covered)plan.targets.add(s);
-        }
-        plan.targets.sort(Policy::compare);
-        for(String top:plan.targets)plan.collect(top,0);
+        plan.collectRoots(selected,false);
         return plan;
     }
+    /** Expand masks in each literal parent once, before displaying the single confirmation. */
+    static Cleanup scanAll(Path base,Policy policy)throws IOException{
+        Cleanup plan=new Cleanup(base,policy);
+        Set<String> candidates=new LinkedHashSet<>(),parents=new LinkedHashSet<>();
+        for(Map.Entry<String,Character> e:policy.items.entrySet()){
+            char c=e.getValue();
+            if(Policy.white(c)||!Policy.on(c))continue;
+            String rule=e.getKey();
+            if(Policy.pattern(c))parents.add(Policy.standardFolder(rule.substring(0,rule.lastIndexOf('/'))));
+            else candidates.add(rule);
+        }
+        for(String parent:parents)plan.expand(parent,candidates);
+        plan.collectRoots(candidates,true);
+        return plan;
+    }
+    private void expand(String parent,Set<String> candidates)throws IOException{
+        Path folder=parent.isEmpty()?root:resolve(parent);
+        try{
+            if(!inspect(folder).isDirectory()){skipped++;return;}
+            try(DirectoryStream<Path> children=Files.newDirectoryStream(folder)){
+                for(Path child:children){
+                    if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+                    String path=parent+"/"+child.getFileName();
+                    if(policy.matchesDirectMask(path)&&candidates.add(path)&&candidates.size()>MAX_ENTRIES)
+                        throw new LimitException("匹配项超过 2 万，请先缩小规则范围");
+                }
+            }
+        }catch(InterruptedIOException|LimitException e){throw e;}
+        catch(NoSuchFileException ignored){}
+        catch(IOException|SecurityException e){skipped++;}
+    }
+    static final class LimitException extends IOException{
+        LimitException(String message){super(message);}
+    }
+    private void collectRoots(Collection<String> selected,boolean auto)throws IOException{
+        List<String> ordered=new ArrayList<>(selected);
+        ordered.sort(Policy::compare);
+        Set<String> accepted=new HashSet<>();
+        for(String s:ordered){
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+            String stop=blocked(policy,s);
+            if(stop!=null){
+                if(!auto)throw new IOException(s+"  "+stop);
+                skipped++;continue;
+            }
+            boolean covered=false;
+            for(int end=s.lastIndexOf('/');end>0;end=s.lastIndexOf('/',end-1))
+                if(accepted.contains(s.substring(0,end))){covered=true;break;}
+            if(covered||accepted.contains(s))continue;
+            int before=entries.size(),dirs=folders;long size=bytes;
+            try{
+                collect(s,0);
+                accepted.add(s);targets.add(s);
+                if(policy.matchesDirectMask(s))matched++;
+            }catch(InterruptedIOException|LimitException e){throw e;}
+            catch(IOException|SecurityException|DirectoryIteratorException e){
+                if(!auto)throw e;
+                // A link or inaccessible descendant invalidates this entire candidate.
+                if(before!=entries.size()||!(e instanceof NoSuchFileException))skipped++;
+                entries.subList(before,entries.size()).clear();folders=dirs;bytes=size;
+            }
+        }
+    }
     private void collect(String rel,int depth)throws IOException{
-        if(Thread.currentThread().isInterrupted())throw new IOException("已取消");
-        if(depth>96)throw new IOException("目录过深，请选择子目录");
-        if(entries.size()>=MAX_ENTRIES)throw new IOException("一次最多预览 2 万项，请分批选择");
+        if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+        if(depth>96)throw new IOException("目录层级过深");
+        if(Policy.reserved(rel))throw new IOException("包含系统目录");
+        if(entries.size()>=MAX_ENTRIES)throw new LimitException("一次最多清理 2 万项，请先缩小规则范围");
         Path path=resolve(rel);
         Item item=new Item(rel,inspect(path));
         entries.add(item);

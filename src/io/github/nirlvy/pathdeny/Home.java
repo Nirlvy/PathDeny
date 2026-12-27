@@ -32,8 +32,8 @@ public final class Home extends Activity {
     private TextView status,sub,tabDeny,tabSafe,summary;
     private Switch master;
     private View lightDot;
-    private boolean picking,choosingPresets,cleaning;
-    private boolean inSubpage(){return picking||choosingPresets||cleaning;}
+    private boolean picking,choosingPresets;
+    private boolean inSubpage(){return picking||choosingPresets;}
     private final Map<String,Place> places=new HashMap<>();
     private boolean switching,loaded;
     private int homeScroll;
@@ -151,7 +151,7 @@ public final class Home extends Activity {
     }
     @Override protected void onResume(){
         super.onResume();
-        if(!deleting&&(picking||cleaning)&&!Client.permission())home();
+        if(picking&&!Client.permission())home();
         if(afterPermission!=null){
             Runnable task=afterPermission;afterPermission=null;
             if(Client.permission())task.run();else toast("未授予文件权限，仍可手动输入路径");
@@ -161,7 +161,7 @@ public final class Home extends Activity {
     @Override protected void onDestroy(){request++;worker.shutdown();listing.shutdownNow();super.onDestroy();}
     void home(){
         if(picking&&search!=null)((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);
-        picking=choosingPresets=cleaning=false;request++;root.removeAllViews();
+        picking=choosingPresets=false;request++;root.removeAllViews();
         selection=null;places.clear();files.clear();visible.clear();
         browser=null;adapter=null;search=null;
         scroller=new ScrollView(this);scroller.setVerticalScrollBarEnabled(false);scroller.setFillViewport(false);
@@ -182,7 +182,7 @@ public final class Home extends Activity {
         gap(card,15);LinearLayout tools=row();
         Configuration cfg=getResources().getConfiguration();
         boolean compact=cfg.screenWidthDp<300*cfg.fontScale;
-        TextView info=button("接入与诊断",0,this::diagnosis);if(!compact)prefix(info,R.drawable.ic_pulse,18,fg);
+        TextView info=button("查看状态",0,this::diagnosis);if(!compact)prefix(info,R.drawable.ic_pulse,18,fg);
         pad(info,6,9);info.setMinHeight(dp(42));wide(tools,info);gap(tools,9);
         TextView test=button("运行自检",2,this::test);if(!compact)prefix(test,R.drawable.ic_verify,18,accent);
         pad(test,6,9);test.setMinHeight(dp(42));wide(tools,test);card.addView(tools);surface.addView(card);
@@ -235,7 +235,7 @@ public final class Home extends Activity {
             choose.setCompoundDrawablesRelative(null,null,glyph(R.drawable.ic_right,17,accent),null);
             preset.addView(choose);content.addView(preset);gap(content,11);
         }else if(d>0){
-            TextView clean=button("清理已有内容",0,this::cleanup);
+            TextView clean=button("清理全部匹配项",0,this::cleanup);
             prefix(clean,R.drawable.ic_clean,17,accent);clean.setTextColor(accent);
             content.addView(clean,FILL,WRAP);gap(content,10);
         }
@@ -250,15 +250,17 @@ public final class Home extends Activity {
             empty.addView(heading);gap(empty,5);
             TextView hint=caption("选择已有路径，或手动输入还没生成的路径。");
             hint.setGravity(Gravity.CENTER);empty.addView(hint);content.addView(empty);
+        }else if(!white){
+            renderDenyTree();
         }else{
             LinearLayout list=cardList();
             List<String> sorted=new ArrayList<>(policy.items.keySet());sorted.sort(Policy::order);
             for(String p:sorted){
-                char type=policy.items.get(p);if(Policy.white(type)!=white)continue;
+                char type=policy.items.get(p);if(!Policy.white(type))continue;
                 if(list.getChildCount()>0)divider(list);
                 LinearLayout r=row();pad(r,1,10);
                 LinearLayout main=row();
-                rowIcon(main,white?R.drawable.guard:R.drawable.folder,33);
+                rowIcon(main,R.drawable.guard,33);
                 LinearLayout t=col();pad(t,0,3);
                 t.addView(text(p,15,Policy.on(type)?fg:muted,true));gap(t,3);
                 wide(main,t);wide(r,main);gap(r,4);
@@ -276,6 +278,107 @@ public final class Home extends Activity {
             content.addView(list);
         }
     }
+    private final Set<String> expandedDenyFolders=new HashSet<>();
+
+    private static final class DenyNode {
+        final SortedMap<String,DenyNode> children=new TreeMap<>(Policy::compare);
+        String rule;
+        int size;
+    }
+
+    private void renderDenyTree(){
+        DenyNode root=new DenyNode();
+        for(Map.Entry<String,Character> entry:policy.items.entrySet()){
+            if(Policy.white(entry.getValue()))continue;
+            String path=entry.getKey();
+            DenyNode node=root;
+            for(String part:path.substring(1).split("/")){
+                node=node.children.computeIfAbsent(part,key->new DenyNode());
+                node.size++;
+            }
+            node.rule=path;
+        }
+        LinearLayout list=cardList();
+        renderDenyChildren(list,root,"",0);
+        content.addView(list);
+    }
+
+    private void renderDenyChildren(LinearLayout list,DenyNode parent,String base,int depth){
+        for(Map.Entry<String,DenyNode> entry:parent.children.entrySet()){
+            DenyNode node=entry.getValue();
+            String label=(depth==0?"/":"")+entry.getKey();
+            // A directory without a rule or multiple branches adds no useful folding level.
+            while(node.rule==null&&node.children.size()==1){
+                Map.Entry<String,DenyNode> only=node.children.entrySet().iterator().next();
+                label+="/"+only.getKey();
+                node=only.getValue();
+            }
+            if(node.children.isEmpty()){
+                denyRuleRow(list,label,node.rule,depth);
+                continue;
+            }
+            String path=depth==0?label:base+"/"+label;
+            boolean open=expandedDenyFolders.contains(path);
+            LinearLayout header=denyTreeRow(list,depth);
+            rowIcon(header,R.drawable.folder,29);
+            LinearLayout heading=col();
+            heading.addView(text(label,15,fg,true));
+            gap(heading,3);
+            heading.addView(caption(node.size+" 条规则"));
+            wide(header,heading);
+            gap(header,6);
+            ImageView arrow=art(R.drawable.ic_right);
+            arrow.setColorFilter(accent);
+            arrow.setRotation(open?90:0);
+            header.addView(arrow,dp(20),dp(20));
+            header.setContentDescription(path+"，"+node.size+" 条规则");
+            header.setStateDescription(open?"已展开":"已折叠");
+            click(header,0,14,()->{
+                if(!expandedDenyFolders.remove(path))expandedDenyFolders.add(path);
+                render();
+            });
+            if(open){
+                if(node.rule!=null)denyRuleRow(list,"此目录本身",node.rule,depth+1);
+                renderDenyChildren(list,node,path,depth+1);
+            }
+        }
+    }
+
+    private LinearLayout denyTreeRow(LinearLayout list,int depth){
+        if(list.getChildCount()>0)divider(list);
+        LinearLayout r=row();
+        // Keep the rule text and switch usable at deep levels on narrow screens.
+        r.setPaddingRelative(dp(1+12*Math.min(depth,3)),dp(8),dp(1),dp(8));
+        list.addView(r,FILL,WRAP);
+        return r;
+    }
+
+    private void denyRuleRow(LinearLayout list,String label,String path,int depth){
+        char type=policy.items.get(path);
+        LinearLayout r=denyTreeRow(list,depth);
+        LinearLayout main=row();
+        if(depth==0)rowIcon(main,R.drawable.folder,29);
+        LinearLayout title=col();
+        title.addView(text(label,15,Policy.on(type)?fg:muted,true));
+        gap(title,3);
+        String note=!Policy.on(type)?"已暂停":Policy.deep(type)?"包含子项":Policy.pattern(type)?"":"仅此路径";
+        if(Policy.pattern(type))note=note.isEmpty()?"通配符":"通配符  ·  "+note;
+        title.addView(caption(note+"  ·  编辑"));
+        wide(main,title);
+        main.setContentDescription(path+"，"+note+"，编辑");
+        click(main,0,14,()->edit(path));
+        wide(r,main);
+        gap(r,4);
+        Switch toggle=new Glass.Toggle(this,night);
+        toggle.setContentDescription(path);
+        toggle.setChecked(Policy.on(type));
+        toggle.setOnCheckedChangeListener((view,on)->{
+            Map<String,Character> next=copy();
+            next.put(path,Policy.toggle(type,on));
+            save(new Policy(policy.enabled,next));
+        });
+        r.addView(toggle);
+    }
     Map<String,Character> copy(){return new LinkedHashMap<>(policy.items);}
     boolean save(Policy next){
         if(!Source.prefs(this).edit().putString("snapshot",next.encode()).commit()){toast("规则写入失败");render();return false;}
@@ -290,56 +393,29 @@ public final class Home extends Activity {
     }
     void drawStatus(){
         if(inSubpage())return;
-        int dot=state==null?accent:!policy.enabled?muted:state.ready()&&(state.test==null||state.test.deletePassed())?color("#00B981","#39E9AB"):color("#F29A23","#FFB84A");
+        boolean primary=Client.userZero();
+        boolean healthy=state!=null&&state.canTest()&&(state.test==null?state.ready():state.test.allPassed());
+        int dot=!primary||!policy.enabled?muted:state==null?accent:healthy?color("#00B981","#39E9AB"):color("#F29A23","#FFB84A");
         GradientDrawable indicator=new GradientDrawable();indicator.setShape(GradientDrawable.OVAL);indicator.setColor(dot);
         indicator.setStroke(dp(.8f),night?0x55ffffff:0x90ffffff);lightDot.setBackground(indicator);
-        if(!Client.userZero()){status.setText("仅支持主用户");sub.setText("当前空间不会启用拦截。");return;}
-        if(state==null){status.setText("正在核对接入状态");sub.setText("规则保存在本机");return;}
-        if(!state.connected){status.setText("尚未接入 LSPosed");sub.setText("可先编辑规则。在 LSPosed 勾选媒体存储，重启手机后再打开。");return;}
-        if(state.old){status.setText("等待重启");sub.setText("媒体存储仍在使用旧版模块，重启手机后再自检。");return;}
-        if(!state.same){status.setText("规则尚未同步");sub.setText("请在接入与诊断中重新检测。");return;}
-        if(!policy.enabled){status.setText("全局已暂停");sub.setText("保存的规则暂不执行。");return;}
-        if(state.test!=null&&!state.test.deletePassed()){
-            status.setText(state.test.removed?"文件防删未拦住":"文件防删未验证");
-            sub.setText("本次自检通过 "+Integer.bitCount(state.test.passed)+" / 5 项。可在接入与诊断中查看删除接口。");return;
-        }
-        if(!state.direct()){
-            if(state.test!=null&&state.test.deletePassed()){
-                status.setText("文件防删自检通过");sub.setText("主入口未接入，本次测试由备用入口拦截。共通过 "+Integer.bitCount(state.test.passed)+" / 5 项。");
-            }else{
-                status.setText("文件防删待验证");
-                sub.setText("规则已同步。删除主入口未接入，"+(state.fallback()?"已接入备用入口。":"")+"请点运行自检。");
-            }
-            return;
-        }
-        if(!state.ready()){status.setText("部分接口已接入");sub.setText("已接入 "+Integer.bitCount(state.hooks&15)+" / 4 个主接口，可运行自检。");return;}
-        int active=0;for(char c:policy.items.values())if(Policy.on(c))active++;
-        status.setText("媒体存储已接入");
-        sub.setText(active+" 条启用  ·  已拦截 "+state.hits+" 次\n"+(state.test==null?"规则已同步，可运行自检核验。":"本次自检通过 "+Integer.bitCount(state.test.passed)+" / 5 项。"));
+        String[] message=diagnostics(state).split("\n",2);
+        status.setText(message[0]);
+        sub.setText(primary&&policy.enabled&&state!=null&&!state.connected?"请在 LSPosed 启用模块并重启手机。":message[1]);
     }
     String diagnostics(Client.Status s){
-        StringBuilder msg=new StringBuilder();
-        if(s==null||!s.connected){
-            msg.append("1. 在 LSPosed 启用 PathDeny。\n2. 作用域只勾选「媒体存储」或「媒体提供程序」。\n3. 重启手机，再回到这里自检。\n\n");
-        }
-        if(s!=null){
-            msg.append("媒体存储包名\n").append(s.host).append("\n\n");
-            if(!s.connected)msg.append("尚未收到回执。").append(s.reason);
-            else{
-                msg.append(s.old?"旧版模块仍在运行，请重启手机。":s.same?"规则已同步":"规则尚未同步").append("\n");
-                msg.append("黑名单阻止重建，防删白名单阻止删除。\n\n");
-                String[] names={"新建文件","新建与删除目录","删除文件（主入口）","移动与改名","媒体库删除","媒体库路径检查"};
-                for(int j=0;j<names.length;j++)msg.append((s.hooks&(1<<j))!=0?"已接入　":"未接入　").append(names[j]).append("\n");
-                if(!s.old){
-                    msg.append("\n文件防删自检\n").append(s.test==null?"本次尚未验证，请点运行自检。":s.test.deletion());
-                    msg.append("\n备用入口　").append(s.routes());
-                    if(!s.deleteInfo.isEmpty())msg.append("\n").append(s.deleteInfo);
-                }
-                if(!s.last.isEmpty())msg.append("\n\n最近拦截\n").append(s.last);
-            }
-        }
-        msg.append("\n\n仅保护经过媒体存储的共享文件。Root、底层直写等操作可能绕过拦截。\n\n文件访问权限").append(Client.permission()?"已开启":"未开启");
-        return msg.toString();
+        if(!Client.userZero())return "仅支持主用户\n请切回手机的主用户。";
+        if(!policy.enabled)return "拦截已暂停\n打开首页开关后，规则才会执行。";
+        if(s==null)return "正在检查连接\n请稍等。";
+        if(!s.connected)return "尚未连接\n在 LSPosed 启用 PathDeny，只勾选「媒体存储」或「媒体提供程序」，然后重启手机。";
+        if(s.old)return "需要重启手机\n重启后再运行自检。";
+        if(!s.same)return "规则尚未同步\n请点「重新检测」。";
+        if(s.test==null&&s.ready())return "规则已同步\n已拦截 "+s.hits+" 次。";
+        String next=Client.permission()?"请运行自检。":"请先开启文件访问权限，再运行自检。";
+        if(s.test==null)return "拦截待验证\n"+next;
+        if(s.test.allPassed())return "自检通过\n已验证 5 项文件操作。";
+        String result="自检通过 "+s.test.passedCount()+" / 5 项。";
+        if(s.test.removed)return "文件删除未拦住\n"+result+" "+next;
+        return "部分操作未验证\n"+result+" "+next;
     }
     AlertDialog.Builder sheet(){
         return new AlertDialog.Builder(this,R.style.GlassAlert){
@@ -424,7 +500,11 @@ public final class Home extends Activity {
         holder.scrollTo(0,0);
     }
     void diagnosis(){
-        sheet().setTitle("接入与诊断").setMessage(diagnostics(state))
+        String message=diagnostics(state);
+        if(Client.userZero()&&policy.enabled&&state!=null&&state.canTest()&&!state.last.isEmpty()){
+            message+="\n\n最近拦截\n"+state.last;
+        }
+        sheet().setTitle("查看状态").setMessage(message)
             .setNegativeButton("关闭",null).setNeutralButton("文件权限",(d,w)->settings()).setPositiveButton("重新检测",(d,w)->sync()).show();
     }
     ComponentName launcher(){return new ComponentName(this,Policy.APP+".Launcher");}
@@ -464,10 +544,9 @@ public final class Home extends Activity {
         .setNegativeButton("稍后",null).setPositiveButton("去设置",(d,w)->{afterPermission=task;settings();}).show();
     }
     void test(){
-        if(state==null||!state.canTest()){diagnosis();return;}
-        if(!policy.enabled){toast("请先打开拦截开关");return;}
+        if(!Client.userZero()||!policy.enabled||state==null||!state.canTest()){diagnosis();return;}
         if(!Client.permission()){access(this::test);return;}
-        sheet().setTitle("验证 5 项文件操作").setMessage("在 Download 内用随机名称测试新建、改名与删除。自检会清理自己创建的测试项，不改你的名单。")
+        sheet().setTitle("运行自检").setMessage("在下载文件夹检查新建、改名和删除是否会被拦截。结束后自动清理测试文件和目录。")
             .setNegativeButton("取消",null).setPositiveButton("开始",(d,i)->{
                 Policy p=policy;AlertDialog wait=sheet().setMessage("正在检查共享存储…").setCancelable(false).show();
                 worker.execute(()->{
@@ -573,15 +652,31 @@ public final class Home extends Activity {
         char type=policy.items.get(p);
         LinearLayout body=col();pad(body,22,10);TextView label=text(p,16,fg,true);label.setTextIsSelectable(true);body.addView(label);
         gap(body,13);CheckBox deep=new CheckBox(this);deep.setTextColor(fg);deep.setTextSize(15);deep.setMinHeight(dp(48));deep.setText("包括全部子项");deep.setChecked(Policy.deep(type));body.addView(deep);
-        body.addView(caption(white?"选中后，子项也不能删除、改名或移入。仍可直接修改文件内容。":"选中后，也会阻止在此目录内新建文件和目录。"));
+        body.addView(caption(white?"选中后，子项也不能删除、改名或移入。仍可直接修改文件内容。":
+            Policy.pattern(type)?"选中后，匹配的目录内也不能新建。清理时会列出匹配项和目录内容。":"选中后，也会阻止在此目录内新建文件和目录。"));
         sheet().setTitle("编辑规则").setView(body)
             .setNeutralButton("移除规则",(d,w)->{Map<String,Character> next=copy();next.remove(p);update(next);})
-            .setNegativeButton("取消",null).setPositiveButton("保存",(d,w)->{Map<String,Character> next=copy();next.put(p,Policy.toggle(Policy.type(white,deep.isChecked()),Policy.on(type)));update(next);}).show();
+            .setNegativeButton("取消",null).setPositiveButton("保存",(d,w)->{
+                Map<String,Character> next=copy();
+                char changed=Policy.pattern(type)?Policy.patternType(deep.isChecked()):Policy.type(white,deep.isChecked());
+                next.put(p,Policy.toggle(changed,Policy.on(type)));update(next);
+            }).show();
     }
     boolean add(Collection<String> paths,boolean deep){
         Map<String,Character> next=copy();
         for(String p:paths){
             char type=Policy.type(white,deep);
+            if(p.indexOf('*')>=0){
+                if(white){toast("防删白名单请填写具体路径");return false;}
+                p=Policy.standardFolder(p);
+                type=Policy.patternType(deep);
+                if(p.equals("/*")){toast("不能匹配整个共享存储");return false;}
+                if(p.indexOf('*')<p.lastIndexOf('/')||p.contains("**")){
+                    toast("通配符 * 只能用在最后一级名称中，不能连写");return false;
+                }
+                Character old=next.get(p);
+                if(old!=null&&!Policy.pattern(old)){toast("已有同名的精确规则，请先移除它");return false;}
+            }
             if(Policy.fixed(p)){toast("此目录已固定在防删白名单中");return false;}
             if(!Policy.valid(p,type)){toast("请填写共享存储内的有效路径");return false;}
             if(next.containsKey(p)&&Policy.white(next.get(p))!=white){toast(p+" 已在另一名单中，请先移除");return false;}
@@ -592,8 +687,11 @@ public final class Home extends Activity {
     }
     void manual(){
         LinearLayout body=col();pad(body,20,8);
-        EditText input=new EditText(this);input.setHint(white?"/Documents/重要文件.pdf":"/Download/Example.tmp");input.setSingleLine();inputStyle(input);body.addView(input);gap(body,10);
-        body.addView(caption("相对共享存储根目录填写，也可以粘贴完整路径。区分大小写，不使用通配符。"));
+        EditText input=new EditText(this);input.setHint(white?"/Documents/重要文件.pdf":"/Download/.*");input.setSingleLine();inputStyle(input);body.addView(input);gap(body,10);
+        body.addView(caption(white?"请填写具体路径，区分大小写。":"最后一级名称可用通配符 *。/Download/.* 只匹配下载目录下以点开头的文件和文件夹。"));
+        if(!white){
+            gap(body,7);body.addView(caption("清理时会列出匹配项和目录内容，确认后才删除。"));
+        }
         CheckBox deep=new CheckBox(this);deep.setTextColor(fg);deep.setTextSize(15);deep.setMinHeight(dp(48));deep.setText("包括全部子项");body.addView(deep);
         AlertDialog d=sheet().setTitle(white?"添加防删路径":"添加禁止创建路径").setView(body).setNegativeButton("取消",null).setPositiveButton("添加",null).show();
         d.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->{
@@ -611,65 +709,31 @@ public final class Home extends Activity {
         if(!Client.permission()){access(this::cleanup);return;}
         showCleanup();
     }
-    private boolean deleting;
+    private boolean scanning,deleting;
     void showCleanup(){
-        cleaning=true;page("清理已有内容");
-        final long token=++request;final Policy source=policy;
-        root.addView(caption("仅清理勾选的黑名单路径，规则会保留。选择目录会删除目录和里面的所有内容。"));
-        gap(root,8);
-        ScrollView scroll=new ScrollView(this);LinearLayout list=cardList();scroll.addView(list,FILL,WRAP);tall(root,scroll);
-        TextView progress=caption("正在检查黑名单路径…");pad(progress,8,16);list.addView(progress);
-        Set<String> targets=new LinkedHashSet<>();
-        TextView preview=button("预览待删内容",1,()->previewCleanup(new LinkedHashSet<>(targets)));
-        preview.setEnabled(false);preview.setAlpha(.55f);gap(root,8);root.addView(preview,FILL,WRAP);
-        listing.execute(()->{
-            Map<String,String> notes=new LinkedHashMap<>();
-            try{
-                Cleanup scan=new Cleanup(Client.root().toPath(),source);
-                List<String> paths=new ArrayList<>(source.items.keySet());paths.sort(Policy::compare);
-                for(String p:paths){
-                    if(Thread.currentThread().isInterrupted())return;
-                    if(!Policy.white(source.items.get(p)))notes.put(p,scan.status(p));
-                }
-            }catch(IOException|RuntimeException e){
-                runOnUiThread(()->{if(!closed()&&token==request)progress.setText("无法读取共享存储，请检查文件权限。");});return;
-            }
-            runOnUiThread(()->{
-                if(closed()||!cleaning||token!=request)return;
-                list.removeAllViews();
-                for(Map.Entry<String,String> e:notes.entrySet()){
-                    String p=e.getKey(),why=e.getValue();
-                    MarkBox check=option(list,p,why==null?"可清理":why,Selection.NONE,why==null,null);
-                    check.setOnCheckedChangeListener((b,on)->{
-                        if(on)targets.add(p);else targets.remove(p);
-                        check.showState(on?Selection.CHECKED:Selection.NONE);
-                        preview.setEnabled(!targets.isEmpty());preview.setAlpha(targets.isEmpty()?.55f:1);
-                        preview.setText(targets.isEmpty()?"预览待删内容":"预览待删内容  ·  "+targets.size()+" 条路径");
-                    });
-                }
-            });
-        });
-    }
-    void previewCleanup(Set<String> targets){
-        if(targets.isEmpty()||!cleaning)return;
+        if(scanning||deleting||white||inSubpage())return;
+        scanning=true;
         final long token=++request;final Policy rules=policy;
-        AlertDialog busy=sheet().setMessage("正在统计文件和目录…")
-            .setNegativeButton("取消",null).show();
+        AlertDialog busy=sheet().setMessage("正在检查黑名单…").setNegativeButton("取消",null).show();
         Future<?> scan=listing.submit(()->{
             try{
-                Cleanup plan=Cleanup.scan(Client.root().toPath(),rules,targets);
+                Cleanup plan=Cleanup.scanAll(Client.root().toPath(),rules);
                 runOnUiThread(()->{
                     if(closed()||token!=request||!busy.isShowing())return;
-                    busy.dismiss();confirmCleanup(plan);
+                    busy.dismiss();
+                    if(plan.entries.isEmpty()){
+                        toast(plan.skipped==0?"暂无可清理内容":"没有可清理的内容，已跳过受保护或无法读取的路径");
+                    }else confirmCleanup(plan);
                 });
             }catch(IOException|RuntimeException e){
                 runOnUiThread(()->{
                     if(closed()||token!=request||!busy.isShowing())return;
-                    busy.dismiss();toast("无法完整预览，未删除。"+(e.getMessage()==null?"请重新选择":e.getMessage()));
+                    busy.dismiss();
+                    toast(e instanceof Cleanup.LimitException?e.getMessage():"无法检查文件，请确认存储权限");
                 });
             }
         });
-        busy.setOnDismissListener(d->scan.cancel(true));
+        busy.setOnDismissListener(d->{scanning=false;scan.cancel(true);});
     }
     void confirmCleanup(Cleanup plan){
         LinearLayout body=col();pad(body,19,7);
@@ -677,8 +741,9 @@ public final class Home extends Activity {
         String size=android.text.format.Formatter.formatShortFileSize(this,plan.bytes);
         body.addView(text((total-plan.folders)+" 个文件  ·  "+plan.folders+" 个目录  ·  "+size,15,fg,true));
         gap(body,6);
-        body.addView(text("不经过回收站，无法撤销。黑名单规则会保留。",14,amber,true));
-        if(!policy.enabled||state==null||!state.ready())body.addView(caption("尚未确认拦截生效，清理后仍可能重建。"));
+        body.addView(text("以下内容将永久删除，黑名单规则保留。",14,amber,true));
+        if(plan.matched>0)body.addView(caption("含通配符匹配项，匹配目录内的内容也会删除。"));
+        if(plan.skipped>0)body.addView(caption("已跳过 "+plan.skipped+" 个受保护或无法读取的路径。"));
         gap(body,10);
         ListView paths=new ListView(this);
         paths.setAdapter(new BaseAdapter(){
@@ -697,9 +762,11 @@ public final class Home extends Activity {
         dialog.getButton(DialogInterface.BUTTON_POSITIVE).setTextColor(color("#AF3028","#FFAA9C"));
     }
     void deleteReviewed(Cleanup plan){
-        if(!cleaning||deleting||!Client.userZero()||!Client.permission()){toast("文件权限或页面已变更，请重新预览");return;}
+        if(deleting||closed()||white||inSubpage()||!Client.userZero()||!Client.permission()){
+            toast("请检查文件权限后重新清理");return;
+        }
         deleting=true;
-        AlertDialog busy=sheet().setCancelable(false).setMessage("正在清理已确认的内容…").show();
+        AlertDialog busy=sheet().setCancelable(false).setMessage("正在清理…").show();
         listing.execute(()->{
             String message;
             try{
@@ -709,8 +776,7 @@ public final class Home extends Activity {
             String report=message;
             runOnUiThread(()->{
                 if(closed())return;
-                deleting=false;busy.dismiss();home();
-                sheet().setTitle("清理结果").setMessage(report).setPositiveButton("完成",null).show();
+                deleting=false;busy.dismiss();toast(report);
             });
         });
     }
@@ -856,7 +922,7 @@ public final class Home extends Activity {
     }
     @Override public void onBackPressed(){
         if(picking){if(currentFolder.equals("/"))home();else upOne();}
-        else if(choosingPresets||cleaning)home();
+        else if(choosingPresets)home();
         else super.onBackPressed();
     }
 }

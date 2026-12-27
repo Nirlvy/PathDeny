@@ -96,7 +96,98 @@ public final class PolicyTest {
    check(Cleanup.scan(root,p,Arrays.asList("/keep")).execute(p).deleted==1);
    check(!Files.exists(root.resolve("keep")));
  }
+ static void wildcardTests()throws Exception{
+   Policy hidden=parse("1\nG/Download/.*");
+   check(hidden.encode().equals("1\nG/Download/.*"));
+   check(standardFolder(input("/sdcard/download/.*")).equals("/Download/.*"));
+   check(standardFolder("/downloaded/.*").equals("/downloaded/.*"));
+   for(String prefix:ROOTS){
+     for(int op:new int[]{CREATE,MKDIR}){
+       for(String name:new String[]{".a",".hidden.zip","..abc",".中文",".a[b]"}){
+         check(hidden.deny(op,prefix+"/Download/"+name,null));
+         check(hidden.deny(op,prefix+"/download/"+name,null));
+       }
+       for(String name:new String[]{"app.apk","a.tmp","regular","sub/.nested",".hidden/nested",".",".."})
+         check(!hidden.deny(op,prefix+"/Download/"+name,null));
+       check(!hidden.deny(op,prefix+"/Download2/.bad",null));
+       check(!hidden.deny(op,prefix+"/DCIM/.bad",null));
+       check(!hidden.deny(op,prefix+"/Download",null));
+       check(!hidden.deny(op,prefix+"//",null));
+     }
+     check(hidden.deny(RENAME,prefix+"/Download/a",prefix+"/Download/.a"));
+     check(!hidden.deny(RENAME,prefix+"/Download/.a",prefix+"/Download/a"));
+     check(!hidden.deny(DELETE,prefix+"/Download/.bad",null));
+     check(!hidden.deny(RMDIR,prefix+"/Download/.bad",null));
+   }
+   check(!hidden.deny(CREATE,"/storage/emulated/1/Download/.bad",null));
+   check(!parse("0\nG/Download/.*").deny(CREATE,A+"/Download/.bad",null));
+   check(!parse("1\ng/Download/.*").deny(CREATE,A+"/Download/.bad",null));
+   check(parse("1\nH/Download/.*").deny(CREATE,A+"/Download/.bad/a",null));
+   check(!parse("1\nH/Download/.*").deny(CREATE,A+"/Download/a/.bad/nested",null));
+   check(parse("1\nG/.*").deny(CREATE,A+"/.test",null));
+   check(!parse("1\nG/.*").deny(CREATE,A+"/Download/.test",null));
+   check(!parse("1\nG/And*").deny(MKDIR,A+"/Android",null));
+   check(!parse("1\nG/Android/*").deny(MKDIR,A+"/Android/data",null));
+   check(!parse("1\nG/Android/*").deny(CREATE,A+"/Android/obb",null));
+   for(String s:new String[]{"/*","/**","/a/**","/*/file","/a/b*/.c","/Android/data/.*","/a/../.*","/ANDROID/OBB/*.tmp","/empty"})
+      refused(()->parse("1\nG"+s));
+   check(matchesName("*.tmp","a.tmp"));check(!matchesName("*.tmp","a.tmp.txt"));
+   check(!matchesName("*.tmp","a.TMP"));check(matchesName("c*.*.tmp","c.txt.tmp"));
+   check(matchesName("*[a]*","x[a]"));check(!matchesName("*[a]*","xa"));
+   check(matchesName("a*b*c","abc"));check(matchesName("a*b*c","a-bcxxbc"));
+   check(!matchesName("a*b*c","a-bcx"));check(matchesName(".*",".data"));
+   Policy old=parse("1\nB/Download/.*\nP/literal*\nD/fold*");
+   check(!old.deny(CREATE,A+"/Download/.abc",null));
+   check(old.deny(CREATE,A+"/Download/.*",null));
+   check(!old.deny(DELETE,A+"/literal.jpg",null));
+   check(old.deny(DELETE,A+"/literal*",null));
+   check(!old.deny(CREATE,A+"/folder/sub",null));
+   check(new Selection(hidden,false).state("/Download")==Selection.PARTIAL);
+   check(new Selection(hidden,false).result().equals(hidden.items));
+ }
+ static void batchTests(Path root)throws Exception{
+   Path dir=Files.createDirectories(root.resolve("Download"));
+   for(String file:new String[]{".cache/item","visible.txt",".file",".pause",".pinned/keep",".guard",".skip.tmp","app.tmp","sub/.keep"}){
+      Path p=dir.resolve(file);Files.createDirectories(p.getParent());Files.writeString(p,"abc");
+   }
+   Files.createSymbolicLink(dir.resolve(".link"),dir.resolve("visible.txt"));
+   Files.createDirectories(dir.resolve(".linked-dir"));
+   Files.createSymbolicLink(dir.resolve(".linked-dir/link"),dir.resolve("visible.txt"));
+   Files.createSymbolicLink(root.resolve("bridge"),dir);
+   Files.createDirectories(root.resolve("Android/data"));
+   Files.createDirectories(root.resolve("Android/obb"));
+   Files.writeString(root.resolve("Android/data/keep"),"preserve");
+   Files.createFile(root.resolve(".root"));
+   Files.createFile(root.resolve("old"));
+   Policy p=parse("1\nG/Download/.*\nG/Download/*.tmp\nG/bridge/*\nG/Android/*\nG/.*\nB/old\nB/Download/.cache/item\nB/missing\nb/Download/.pause\ng/Download/.skip*\nP/Download/.pinned/keep\nP/Download/.guard");
+   Cleanup summary=Cleanup.scanAll(root,p);
+   Set<String> expected=new HashSet<>(Arrays.asList("/.root","/Download/.cache","/Download/.file","/Download/app.tmp","/old"));
+   check(new HashSet<>(summary.targets).equals(expected));
+   check(summary.targets.size()==5&&summary.entries.size()==6&&summary.folders==1&&summary.matched==4);
+   check(summary.skipped>=5);
+   check(summary.bytes==9);
+   refused(()->summary.execute(parse(p.encode()+"\nP/Download/.cache/preserve")));
+   check(Files.exists(dir.resolve(".cache/item")));
+   Files.writeString(dir.resolve(".file"),"new size");
+   refused(()->summary.execute(p));check(Files.exists(root.resolve(".root")));
+   Cleanup ready=Cleanup.scanAll(root,p);
+   Files.writeString(dir.resolve(".later"),"arrived after preview");
+   check(ready.execute(p).deleted==6);
+   for(String path:expected)check(!Files.exists(root.resolve(path.substring(1))));
+   for(String keep:new String[]{".later",".pinned/keep",".guard",".pause",".skip.tmp","visible.txt","sub/.keep",".linked-dir/link",".link"})
+      check(Files.exists(dir.resolve(keep)));
+   check(Files.exists(root.resolve("Android/data/keep")));check(Files.isDirectory(root.resolve("Android/obb")));
+   check(Cleanup.scanAll(root,parse("1\nb/Download/visible.txt\ng/Download/.*")).entries.isEmpty());
+   check(Cleanup.scanAll(root,parse("1\nG/Download/.*\nT/Download")).entries.isEmpty());
+   check(Cleanup.scanAll(root,parse("1\nB/Download\nb/Download/visible.txt")).entries.isEmpty());
+   check(Cleanup.scanAll(root,parse("1\nB/Download/.*")).entries.isEmpty());
+   check(Cleanup.scanAll(root,parse("1\nG/Download/.l*t*r")).targets.equals(Collections.singletonList("/Download/.later")));
+   check(Cleanup.scanAll(root,parse("1\nG/download/.lat*")).targets.equals(Collections.singletonList("/Download/.later")));
+   Files.createDirectories(root.resolve("data/media"));
+   check(Cleanup.scanAll(root,parse("1\nG/da*")).entries.isEmpty());
+ }
  public static void main(String[]a)throws Exception{
+   wildcardTests();batchTests(Files.createTempDirectory("PathDeny-batch"));
    mandatoryAndPicker();cleanupTests(Files.createTempDirectory("PathDeny-fixture"));
    String s="1\nB/Download/ad\nD/Ads\nP/DCIM\nT/Documents/收藏\nP/个人/账单.pdf\nb/paused\np/pass";
    Policy p=parse(s);check(p.encode().equals(s));check(!parse("0"+s.substring(1)).deny(CREATE,A+"/Ads",null));

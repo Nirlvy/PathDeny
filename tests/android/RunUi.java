@@ -68,7 +68,7 @@ public class RunUi {
    assertTrue(a.add(Arrays.asList("/Download/temp","/新建文件夹","/.test"),false));
    a.appSettings();sheetShot(a,"settings","应用设置");ShadowDialog.getLatestDialog().dismiss();
    a.manual();sheetShot(a,"manual","添加禁止创建路径");ShadowDialog.getLatestDialog().dismiss();
-   a.diagnosis();sheetShot(a,"diagnostics","接入与诊断");ShadowDialog.getLatestDialog().dismiss();
+   a.diagnosis();sheetShot(a,"diagnostics","查看状态");ShadowDialog.getLatestDialog().dismiss();
    ctl.pause().stop().destroy();
  }
  @Test @Config(sdk=35,qualifiers="zh-rCN-w360dp-h752dp-night-xhdpi")
@@ -92,6 +92,73 @@ public class RunUi {
    assertTrue(a.add(Arrays.asList("/Download/test"),true));
    assertTrue(a.save(new Policy(false,Source.current(a).items)));
    assertFalse(Source.current(a).enabled);
+   ctl.pause().stop().destroy();
+ }
+ @Test @Config(sdk=35,qualifiers="zh-rCN-w320dp-h568dp-xhdpi")
+ public void denyTreeKeepsRuleActionsAndExpansion() throws Exception {
+   ShadowEnvironment.setExternalStorageDirectory(Paths.get("/storage/emulated/0"));
+   var ctl=Robolectric.buildActivity(Home.class).setup();
+   Home a=ctl.get();View v=a.getWindow().getDecorView();
+   assertTrue(a.add(Arrays.asList("/Cache","/Cache/log","/Cache/data/tmp/a.txt",
+           "/Cache/data/tmp/b.txt","/Cache/data/tmp/*.tmp","/Caches/only","/cache/lower"),false));
+   View cache=find(v,LinearLayout.class,"/Cache，5 条规则");
+   assertNotNull(cache);assertEquals("已折叠",cache.getStateDescription());
+   assertNotNull(seek(v,"/Caches/only"));assertNotNull(seek(v,"/cache/lower"));
+   assertNull(find(v,Switch.class,"/Cache/log"));
+   shot(a,"tree-collapsed",640,1504);
+   cache.performClick();
+   cache=find(v,LinearLayout.class,"/Cache，5 条规则");
+   assertEquals("已展开",cache.getStateDescription());
+   View nested=find(v,LinearLayout.class,"/Cache/data/tmp，3 条规则");
+   assertNotNull(nested);assertNotNull(seek(nested,"data/tmp"));
+   assertEquals("已折叠",nested.getStateDescription());
+   assertNull(find(v,Switch.class,"/Cache/data/tmp/a.txt"));
+   nested.performClick();
+   layout(v,640,1136);
+   View leaf=seek(v,"a.txt");
+   assertNotNull(leaf);assertTrue(leaf.getWidth()>0);
+   int[] pos=new int[2];
+   Switch leafToggle=find(v,Switch.class,"/Cache/data/tmp/a.txt");
+   assertNotNull(leafToggle);leafToggle.getLocationInWindow(pos);
+   assertTrue(pos[0]>=0&&pos[0]+leafToggle.getWidth()<=640);
+   ScrollView list=find(v,ScrollView.class,null);
+   list.scrollTo(0,460);
+   shot(a,"tree-open",640,1504);
+   String pattern="/Cache/data/tmp/*.tmp";
+   assertEquals(Character.valueOf('G'),Source.current(a).items.get(pattern));
+   View editPattern=find(v,LinearLayout.class,pattern+"，通配符，编辑");
+   assertNotNull(editPattern);editPattern.performClick();
+   AlertDialog patternDialog=(AlertDialog)ShadowDialog.getLatestDialog();
+   assertTrue(patternDialog.isShowing());
+   assertNotNull(seek(patternDialog.getWindow().getDecorView(),pattern));
+   find(patternDialog.getWindow().getDecorView(),CheckBox.class,null).performClick();
+   patternDialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick();ShadowLooper.idleMainLooper();
+   assertEquals(Character.valueOf('H'),Source.current(a).items.get(pattern));
+   find(v,Switch.class,pattern).performClick();
+   assertEquals(Character.valueOf('h'),Source.current(a).items.get(pattern));
+   find(v,Switch.class,pattern).performClick();
+   assertEquals(Character.valueOf('H'),Source.current(a).items.get(pattern));
+   find(v,Switch.class,"/Cache").performClick();
+   assertEquals(Character.valueOf('b'),Source.current(a).items.get("/Cache"));
+   assertTrue(find(v,Switch.class,"/Cache/data/tmp/a.txt").isChecked());
+   find(v,LinearLayout.class,"/Cache，已暂停，编辑").performClick();
+   AlertDialog dialog=(AlertDialog)ShadowDialog.getLatestDialog();
+   assertTrue(dialog.isShowing());
+   assertNotNull(seek(dialog.getWindow().getDecorView(),"/Cache"));
+   dialog.getButton(DialogInterface.BUTTON_NEUTRAL).performClick();
+   ShadowLooper.idleMainLooper();
+   assertFalse(Source.current(a).items.containsKey("/Cache"));
+   cache=find(v,LinearLayout.class,"/Cache，4 条规则");
+   assertNotNull(cache);cache.performClick();
+   assertNull(find(v,Switch.class,"/Cache/data/tmp/a.txt"));
+   find(v,LinearLayout.class,"/Cache，4 条规则").performClick();
+   assertNotNull(find(v,Switch.class,"/Cache/data/tmp/a.txt"));
+   seek(v,"防删白名单").performClick();
+   assertNotNull(seek(v,"安卓目录预设"));
+   assertFalse(a.add(Arrays.asList("/Documents/.*"),false));
+   assertNull(find(v,Switch.class,"/Cache/data/tmp/a.txt"));
+   seek(v,"黑名单").performClick();
+   assertNotNull(find(v,Switch.class,"/Cache/data/tmp/a.txt"));
    ctl.pause().stop().destroy();
  }
  @Test public void launchAndEdit() throws Exception {
@@ -191,28 +258,63 @@ public class RunUi {
    assertEquals(updated.encode(),Source.current(a).encode());
    ctl.pause().stop().destroy();
  }
- @Test public void cleanupPreviewCanBeCancelled()throws Exception{
+ @Implements(value=Client.class,isInAndroidSdk=false)
+ public static class TemporaryUser {
+   @Implementation protected static boolean userZero(){return true;}
+   @Implementation protected static boolean permission(){return true;}
+ }
+ AlertDialog awaitCleanup()throws Exception{
+   for(int i=0;i<25;i++){
+     sleep();
+     AlertDialog d=(AlertDialog)ShadowDialog.getLatestDialog();
+     if(d!=null&&d.isShowing()&&d.getButton(DialogInterface.BUTTON_POSITIVE)!=null&&
+        "永久删除".contentEquals(d.getButton(DialogInterface.BUTTON_POSITIVE).getText()))return d;
+   }
+   throw new AssertionError("Confirmation did not open");
+ }
+ @Test @Config(shadows={TemporaryUser.class})
+ public void cleanupPreviewCanBeCancelled()throws Exception{
    java.nio.file.Path base=java.nio.file.Files.createTempDirectory("preview");
    java.nio.file.Files.createDirectories(base.resolve("Cache/a"));
    java.nio.file.Files.writeString(base.resolve("Cache/a/test.tmp"),"hello");
    java.nio.file.Files.createFile(base.resolve("catalog.db"));
+   java.nio.file.Files.createDirectories(base.resolve("Download/.cache"));
+   java.nio.file.Files.createDirectories(base.resolve("Documents"));
+   java.nio.file.Files.writeString(base.resolve("Documents/keep.txt"),"keep");
+   java.nio.file.Files.writeString(base.resolve("Download/.cache/record"),"abc");
+   java.nio.file.Files.writeString(base.resolve("Download/keep.pdf"),"pdf");
+   java.nio.file.Files.createFile(base.resolve("Download/.ok"));
    ShadowEnvironment.setExternalStorageDirectory(base);
    var ctl=Robolectric.buildActivity(Home.class).setup();Home a=ctl.get();View v=a.getWindow().getDecorView();
+   assertEquals(base,Client.root().toPath());
    assertTrue(a.add(Arrays.asList("/Cache","/catalog.db","/Other","/Documents"),false));
-   a.tab(true);assertTrue(a.add(Arrays.asList("/Documents/keep.txt"),false));a.tab(false);
-   a.showCleanup();sleep();sleep();layout(v,720,1504);
-   assertFalse(mark(v,"/Other").isEnabled());assertFalse(mark(v,"/Documents").isEnabled());
-   assertFalse(mark(v,"/Cache").isChecked());assertFalse(mark(v,"/catalog.db").isChecked());
-   mark(v,"/Cache").performClick();shot(a,"cleanup");
-   seek(v,"预览待删内容").performClick();sleep();sleep();
-   AlertDialog d=(AlertDialog)ShadowDialog.getLatestDialog();assertTrue(d.isShowing());
-   assertEquals("永久删除",d.getButton(DialogInterface.BUTTON_POSITIVE).getText().toString());
+   a.tab(true);assertTrue(a.add(Arrays.asList("/Documents/keep.txt","/Download/.ok"),false));a.tab(false);
+   seek(v,"手动输入").performClick();sleep();
+   AlertDialog manual=(AlertDialog)ShadowDialog.getLatestDialog();
+   EditText input=find(manual.getWindow().getDecorView(),EditText.class,null);
+   input.setText("/download/.*");manual.getButton(DialogInterface.BUTTON_POSITIVE).performClick();sleep();
+   Policy initial=Source.current(a);
+   assertEquals(Character.valueOf('G'),initial.items.get("/Download/.*"));
+   assertTrue(initial.deny(Policy.CREATE,Policy.BASE+"/Download/.cache",null));
+   assertFalse(initial.deny(Policy.CREATE,Policy.BASE+"/Download/keep.pdf",null));
+   assertFalse(a.add(Arrays.asList("/*"),false));assertFalse(a.add(Arrays.asList("/Download/*/a"),false));
+   seek(v,"清理全部匹配项").performClick();
+   AlertDialog d=awaitCleanup();View dialog=d.getWindow().getDecorView();
+   assertNull(find(dialog,CheckBox.class,null));assertNotNull(seek(dialog,"含通配符匹配项"));
+   assertEquals(6,find(dialog,ListView.class,null).getCount());
    sheetShot(a,"confirmation","确认永久删除");
-   assertEquals(3,find(d.getWindow().getDecorView(),ListView.class,null).getCount());
    d.getButton(DialogInterface.BUTTON_NEGATIVE).performClick();sleep();
    assertTrue(java.nio.file.Files.exists(base.resolve("Cache/a/test.tmp")));
-   assertTrue(Source.current(a).items.containsKey("/Cache"));
-   a.onBackPressed();assertNotNull(seek(v,"清理已有内容"));ctl.pause().stop().destroy();
+   assertTrue(java.nio.file.Files.exists(base.resolve("Download/.cache/record")));
+   assertEquals(initial.encode(),Source.current(a).encode());
+   seek(v,"清理全部匹配项").performClick();d=awaitCleanup();
+   d.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+   for(int i=0;i<24&&java.nio.file.Files.exists(base.resolve("Cache"));i++)sleep();
+   sleep();
+   for(String gone:new String[]{"Cache","catalog.db","Download/.cache"})assertFalse(java.nio.file.Files.exists(base.resolve(gone)));
+   for(String keep:new String[]{"Download/.ok","Download/keep.pdf","Documents/keep.txt"})assertTrue(java.nio.file.Files.exists(base.resolve(keep)));
+   assertEquals(initial.encode(),Source.current(a).encode());
+   assertNotNull(seek(v,"清理全部匹配项"));ctl.pause().stop().destroy();
  }
  @Test @Config(sdk=35,qualifiers="zh-rCN-w320dp-h568dp-xhdpi")
  public void narrowPresets()throws Exception{
@@ -221,7 +323,7 @@ public class RunUi {
    var ctl=Robolectric.buildActivity(Home.class).setup();
    Home a=ctl.get();View v=a.getWindow().getDecorView();
    shot(a,"narrow-home",640,1136);
-   a.diagnosis();sheetShot(a,"narrow-dialog","接入与诊断");ShadowDialog.getLatestDialog().dismiss();
+   a.diagnosis();sheetShot(a,"narrow-dialog","查看状态");ShadowDialog.getLatestDialog().dismiss();
    assertTrue(a.add(Arrays.asList("/Download/Example.tmp"),false));
    a.edit("/Download/Example.tmp");sheetShot(a,"narrow-edit","编辑规则");ShadowDialog.getLatestDialog().dismiss();
    a.tab(true);a.presets();
@@ -296,23 +398,40 @@ public class RunUi {
    }
    ctl.pause().stop().destroy();
  }
- @Test public void diagnosticSeparatesPrimaryAndBackup()throws Exception{
+ @Test public void diagnosticShowsStatusAndNextStep()throws Exception{
    ShadowEnvironment.setExternalStorageDirectory(Paths.get("/storage/emulated/0"));
    var ctl=Robolectric.buildActivity(Home.class).setup();Home a=ctl.get();sleep();
    Client.Status state=new Client.Status();
-   state.hooks=1|2|8|16|32|64;state.connected=state.same=true;
-   state.host="com.android.providers.media.module";state.deleteInfo="未找到 deleteFileForFuse 方法";
+   state.host="com.android.providers.media.module";state.reason="IllegalStateException";
+   state.deleteInfo="未找到 deleteFileForFuse 方法";
    state.last="新建目录  /storage/emulated/0/Pictures/.gs";
-   String diagnostic=a.diagnostics(state);
-   assertTrue(diagnostic.contains("未接入　删除文件（主入口）"));
-   assertTrue(diagnostic.contains("备用入口　直接删除"));assertTrue(diagnostic.contains("尚未验证"));
    java.lang.reflect.Field field=Home.class.getDeclaredField("state");field.setAccessible(true);field.set(a,state);
-   a.drawStatus();assertNotNull(seek(a.getWindow().getDecorView(),"文件防删待验证"));
+   java.lang.reflect.Field policyField=Home.class.getDeclaredField("policy");policyField.setAccessible(true);
+   Policy current=(Policy)policyField.get(a);
+   policyField.set(a,new Policy(true,current.items));
+   assertTrue(a.diagnostics(null).startsWith("正在检查连接"));
+   a.drawStatus();assertNotNull(seek(a.getWindow().getDecorView(),"尚未连接"));
+   String disconnected=a.diagnostics(state);
+   assertTrue(disconnected.contains("在 LSPosed 启用 PathDeny"));
+   assertFalse(disconnected.contains(state.host));assertFalse(disconnected.contains(state.reason));
+   state.connected=true;state.old=true;
+   assertTrue(a.diagnostics(state).startsWith("需要重启手机"));
+   state.old=false;
+   assertTrue(a.diagnostics(state).startsWith("规则尚未同步"));
+   state.same=true;state.hooks=15;state.hits=6;
+   assertEquals("规则已同步\n已拦截 6 次。",a.diagnostics(state));
+   state.hooks=1|2|8|16|32|64;
+   a.drawStatus();assertNotNull(seek(a.getWindow().getDecorView(),"拦截待验证"));
+   assertFalse(a.diagnostics(state).contains(state.deleteInfo));
    state.test=new Client.Verification(5,62,62,false,"deleteFileUnchecked");a.drawStatus();
-   assertTrue(a.diagnostics(state).contains("通过  ·  deleteFileUnchecked"));
-   assertNotNull(seek(a.getWindow().getDecorView(),"文件防删自检通过"));
+   assertNotNull(seek(a.getWindow().getDecorView(),"自检通过"));
+   assertFalse(state.test.reportText().contains("deleteFileUnchecked"));
+   state.test=new Client.Verification(5,62,60,false,"");a.drawStatus();
+   assertNotNull(seek(a.getWindow().getDecorView(),"部分操作未验证"));
    state.test=new Client.Verification(5,58,62,true,"");a.drawStatus();
-   assertNotNull(seek(a.getWindow().getDecorView(),"文件防删未拦住"));
+   assertNotNull(seek(a.getWindow().getDecorView(),"文件删除未拦住"));
+   policyField.set(a,new Policy(false,current.items));
+   a.drawStatus();assertNotNull(seek(a.getWindow().getDecorView(),"拦截已暂停"));
    ctl.pause().stop().destroy();
  }
 }
