@@ -35,6 +35,14 @@ stage='prepare dependencies'
 LIB=${ROBO_LIB:-}
 if [[ -z $LIB ]]; then
     LIB=$(bash tests/fetch-robolectric.sh)
+    # Build a classpath containing only the artifacts verified against this lock.
+    mkdir -p "$W/locked"
+    while read -r repo path hash jar rest; do
+        [[ -n $repo && $repo != \#* ]] || continue
+        jar=${jar:-${path##*/}}
+        ln -s -- "$LIB/$jar" "$W/locked/$jar"
+    done < tests/robolectric-deps.lock
+    LIB="$W/locked"
 fi
 LIB=$(realpath -- "$LIB")
 if [[ ! -f "$LIB/android-all-instrumented-15-robolectric-12650502-i7.jar" || ! -f "$LIB/robolectric-4.14.1.jar" ]]; then

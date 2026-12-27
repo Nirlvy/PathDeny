@@ -20,8 +20,9 @@ matches_sha256() {
 while read -r repository path sha256 jar jar_sha256; do
     case "$repository" in
         ''|'#'*) continue ;;
-        central) base=https://repo.maven.apache.org/maven2 ;;
-        google) base=https://dl.google.com/dl/android/maven2 ;;
+        central) mirrors=(https://maven-central.storage-download.googleapis.com/maven2
+                          https://repo.maven.apache.org/maven2 https://repo1.maven.org/maven2) ;;
+        google) mirrors=(https://dl.google.com/dl/android/maven2) ;;
         *) printf 'Unknown Robolectric dependency repository: %s\n' "$repository" >&2; exit 1 ;;
     esac
     artifact=${path##*/}
@@ -31,8 +32,18 @@ while read -r repository path sha256 jar jar_sha256; do
         continue
     fi
     printf 'Downloading %s\n' "$artifact" >&2
-    curl -fsSL --proto '=https' --retry 3 --retry-max-time 150 --connect-timeout 15 --max-time 120 \
-        "$base/$path" -o "$work/$artifact"
+    downloaded=false
+    for base in "${mirrors[@]}"; do
+        if curl -fsSL --proto '=https' --retry 2 --retry-max-time 45 --connect-timeout 15 --max-time 120 \
+            "$base/$path" -o "$work/$artifact"; then
+            downloaded=true
+            break
+        fi
+    done
+    if [[ $downloaded != true ]]; then
+        printf 'Could not download %s\n' "$artifact" >&2
+        exit 1
+    fi
     if ! matches_sha256 "$work/$artifact" "$sha256"; then
         printf 'SHA-256 mismatch for %s\n' "$artifact" >&2
         exit 1
