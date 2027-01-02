@@ -2,6 +2,11 @@ name: Android APK
 on:
   push:
     branches: ['**']
+    paths-ignore:
+      - 'AGENTS.md'
+      - 'README.md'
+      - 'STATUS.md'
+      - 'docs/**/*.md'
   workflow_dispatch:
 
 permissions:
